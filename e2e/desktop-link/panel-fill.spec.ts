@@ -71,3 +71,52 @@ test("the panel fills the page in front with the login and its one-time code", a
 	await expect(page.locator("#pass")).toHaveValue("Panel-fill-pw-42");
 	await expect(page.locator("#otp")).toHaveValue(/^\d{6}$/);
 });
+
+test("the panel suggests logins for the active browser tab with an empty query", async ({
+	ext,
+}) => {
+	await desktopConnect();
+	const shown = await linkFromSetup(ext.page);
+	expect(await desktopSymbols()).toBe(shown);
+	await ext.page.getByRole("button", { name: "They match" }).click();
+	await desktopApprove();
+	await joinFromSetup(ext.page);
+
+	await desk(`
+		await front();
+		await click(/^Go to vault$/);
+		await click(/^Add New$/);
+		await click(/^Login/);
+		await fill("input[name=name]", "Tab match");
+		await fill("input[name=username]", "tab@example.com");
+		await fill('input[type="password"]', "Tab-match-pw-99");
+		await click(/Add URL/i);
+		await fill('input[name="urls.0.value"]', "https://fill.example.com");
+		await click(/^Save Login$/);
+		await waitFor(() => text().includes("Tab match"));
+	`);
+
+	await ext.context.route(/fill\.example\.com/, (route) =>
+		route.request().resourceType() === "document"
+			? route.fulfill({ body: PAGE, headers: { "content-type": "text/html" } })
+			: route.fulfill({ status: 200, body: "" }),
+	);
+	const page = await ext.context.newPage();
+	await page.goto("https://fill.example.com/login");
+	await page.bringToFront();
+	await expect
+		.poll(() => desk<string | null>(`return await ${invoke("spotlight_active_tab")};`), {
+			timeout: 20_000,
+		})
+		.toBe("fill.example.com");
+
+	await desk(`
+		const { matches } = await ${invoke("spotlight_search", { query: "", limit: 5, host: "fill.example.com" })};
+		const match = matches.find((m) => m.name === "Tab match");
+		if (!match) throw new Error("no Tab match in " + JSON.stringify(matches));
+		await window.__TAURI_INTERNALS__.invoke("spotlight_request_fill", { vaultId: match.vaultId, id: match.id });
+	`);
+
+	await expect(page.locator("#user")).toHaveValue("tab@example.com");
+	await expect(page.locator("#pass")).toHaveValue("Tab-match-pw-99");
+});

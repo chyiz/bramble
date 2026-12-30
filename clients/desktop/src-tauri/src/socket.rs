@@ -306,6 +306,21 @@ pub fn spotlight_active_tab() -> Option<String> {
     fill_target().map(|(_, host, _)| host)
 }
 
+/// Open vaults linked to the browser that reported `host`, or `None` when no active browser
+/// matches `host`. Keeps empty-query panel suggestions to vaults a fill can reach.
+pub fn active_tab_vaults(open: &[String], host: &str) -> Option<Vec<String>> {
+    let (peer_id, page, _) = fill_target()?;
+    if !page.eq_ignore_ascii_case(host.trim()) {
+        return None;
+    }
+    Some(
+        open.iter()
+            .filter(|v| linked_with(&peer_id, v))
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Fill an entry on the page in front of the user, through a browser that need not be unlocked.
 ///
 /// This hands over ONE credential, which is the whole point of the link: the user should not have
@@ -1907,6 +1922,38 @@ mod tests {
 
         open_vaults::close(Some("vault-b"), false);
         assert_eq!(fill("vault-b"), Err("locked".to_string()));
+        open_vaults::close_all();
+        handshake::handshake_close(link.session_id);
+    }
+
+    #[test]
+    fn active_tab_vaults_returns_only_open_vaults_linked_to_the_reporting_browser() {
+        let _g = pairing::test_lock();
+        let dir = started();
+        vaults(&dir, "vault-a");
+        let mut link = Linked::open(&dir);
+        link.await_registered(true);
+        link.send(serde_json::json!({ "op": "activeTab", "hostname": "github.com" }));
+        await_reported(Some((&link.public_key, "github.com")));
+        github_in("vault-a");
+        github_in("vault-b");
+        let open = vec!["vault-a".into(), "vault-b".into()];
+
+        assert_eq!(
+            active_tab_vaults(&open, "GITHUB.COM"),
+            Some(vec!["vault-a".into()])
+        );
+        assert_eq!(active_tab_vaults(&open, "other.com"), None);
+
+        vaults(&dir, "vault-b");
+        pairing::finish_link(dir.path(), &link.public_key, "Chrome on Mac").unwrap();
+        assert!(pairing::complete_link(dir.path(), &link.public_key).unwrap());
+        vaults(&dir, "vault-a");
+        assert_eq!(
+            active_tab_vaults(&open, "github.com"),
+            Some(vec!["vault-a".into(), "vault-b".into()])
+        );
+
         open_vaults::close_all();
         handshake::handshake_close(link.session_id);
     }
