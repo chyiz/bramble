@@ -51,6 +51,7 @@ import {
 	type DesktopFill,
 	linkIsHeld,
 	onDesktopFillRequest,
+	onDesktopLinkHeld,
 	reportActiveTab,
 } from "./desktop-link";
 import {
@@ -1463,6 +1464,17 @@ onDesktopFillRequest((fill) => {
 	void fillFromDesktop(fill).catch((e) => console.warn("[bramble:link] fill failed:", e));
 });
 
+/** Hostname of a web tab the desktop panel can fill, or empty for non-web pages. */
+function webTabHostname(url: string | undefined): string {
+	if (!url) return "";
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.hostname : "";
+	} catch {
+		return "";
+	}
+}
+
 /** Keep the desktop app told which page this browser is on, so its panel can name the target. */
 function watchActiveTab(): void {
 	const report = async () => {
@@ -1470,20 +1482,23 @@ function watchActiveTab(): void {
 		// find there is nowhere to send the answer.
 		if (!linkIsHeld()) return;
 		const [tab] = await api.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-		let hostname = "";
-		try {
-			hostname = tab?.url ? new URL(tab.url).hostname : "";
-		} catch {
-			// A tab URL we cannot parse (about:, chrome://) is not a fill target.
-		}
-		await reportActiveTab(hostname);
+		await reportActiveTab(webTabHostname(tab?.url));
 	};
 	// Optional, not assumed. Naming the fill target is a convenience, so a host that does not
-	// expose tab events should lose the label rather than fail to load the background at all.
+	// expose tab or window events should lose the label rather than fail to load the background.
 	api.tabs.onActivated?.addListener(() => void report());
-	api.tabs.onUpdated?.addListener((_id, change) => {
-		if (change.url) void report();
+	api.tabs.onUpdated?.addListener((_id, change, tab) => {
+		if (change.url && tab?.active !== false) void report();
 	});
+	// Switching between browser windows does not fire tabs.onActivated. Ignore WINDOW_ID_NONE so
+	// focusing the desktop panel itself keeps the browser tab it is about to fill.
+	const noWindow = api.windows?.WINDOW_ID_NONE ?? -1;
+	api.windows?.onFocusChanged?.addListener((windowId) => {
+		if (windowId !== noWindow) void report();
+	});
+	// watchActiveTab runs before the async handshake finishes, so re-report once the link is live
+	// (including reconnects after the desktop app restarts).
+	onDesktopLinkHeld(() => void report());
 	void report();
 }
 

@@ -278,7 +278,9 @@ fn copy_for_a_while(app: &AppHandle, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A free-text search across every open vault, for the quick-access panel.
+/// A free-text search across every open vault, for the quick-access panel. When `query` is empty
+/// and `host` names the active browser tab, lists logins fitting that host from open vaults linked
+/// to that browser instead.
 ///
 /// Metadata only, like every other read here: the panel lists what it finds and asks for a
 /// secret only when the user acts on one, so a search never puts a credential in the webview.
@@ -293,9 +295,24 @@ fn copy_for_a_while(app: &AppHandle, text: &str) -> Result<(), String> {
 /// match leads, since the first row is the one Return acts on. Alike, they go as
 /// `autolock::open_by_use` lists them.
 #[tauri::command]
-pub fn spotlight_search(app: AppHandle, query: String, limit: u32) -> SearchResults {
+pub fn spotlight_search(
+    app: AppHandle,
+    query: String,
+    limit: u32,
+    host: Option<String>,
+) -> SearchResults {
     let open = autolock::open_by_use();
-    let mut results = search(&open, &query, limit);
+    let mut results = if query.is_empty() {
+        match host.as_deref() {
+            Some(page) if !page.trim().is_empty() => {
+                let vaults = crate::socket::active_tab_vaults(&open, page).unwrap_or_default();
+                for_host(&vaults, page, limit)
+            }
+            _ => SearchResults::default(),
+        }
+    } else {
+        search(&open, &query, limit)
+    };
     if open.len() > 1 {
         let registry = storage::data_dir(&app)
             .and_then(|root| storage::ops::get_meta(&root, VAULT_REGISTRY_KEY))
@@ -366,11 +383,60 @@ pub(crate) fn search(open: &[String], query: &str, limit: u32) -> SearchResults 
             (!hits.is_empty()).then_some((vault.as_str(), hits))
         })
         .collect();
+    collect_groups(&mut groups, limit)
+}
+
+/// Logins fitting `host` across `open`, closest host first, for the quick-access panel when its
+/// search box is empty. Uses the same `host_match` rules as `entry_allows_host`, so nothing
+/// suggested here is refused at fill time.
+pub(crate) fn for_host(open: &[String], host: &str, limit: u32) -> SearchResults {
+    let page = host.trim();
+    if page.is_empty() {
+        return SearchResults::default();
+    }
+    let page = vec![page.to_owned()];
+    let index = INDEX.lock().unwrap();
+    let mut groups: Vec<(&str, Vec<(u32, &IndexEntry)>)> = open
+        .iter()
+        .filter(|vault| open_vaults::is_open(vault))
+        .filter_map(|vault| {
+            let entries = index.get(vault)?;
+            let logins: Vec<&IndexEntry> = entries
+                .iter()
+                .filter(|e| e.kind == "login" && !e.hostnames.is_empty())
+                .collect();
+            if logins.is_empty() {
+                return None;
+            }
+            let hosts = logins
+                .iter()
+                .map(|e| LoginHosts {
+                    hosts: e.hostnames.clone(),
+                    rules: e.host_rules.clone(),
+                    subdomain_match: e.subdomain_match.clone(),
+                })
+                .collect();
+            let mut hits: Vec<(u32, &IndexEntry)> = fit_hosts(hosts, page.clone(), Vec::new())
+                .into_iter()
+                .zip(logins)
+                .filter_map(|(fit, e)| fit.map(|f| (f.rank, e)))
+                .collect();
+            hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            (!hits.is_empty()).then_some((vault.as_str(), hits))
+        })
+        .collect();
+    collect_groups(&mut groups, limit)
+}
+
+fn collect_groups<R: Ord>(
+    groups: &mut Vec<(&str, Vec<(R, &IndexEntry)>)>,
+    limit: u32,
+) -> SearchResults {
     // Stable, so vaults whose best matches are alike stay in the order given.
-    groups.sort_by_key(|(_, hits)| hits[0].0);
+    groups.sort_by(|a, b| a.1[0].0.cmp(&b.1[0].0));
     let shown = rows_each(groups.iter().map(|(_, h)| h.len() as u32).collect(), limit);
     let matches = groups
-        .into_iter()
+        .drain(..)
         .zip(shown)
         .flat_map(|((vault, hits), shown)| {
             hits.into_iter()
@@ -978,5 +1044,115 @@ mod tests {
                        "username":"u","password":"p","somethingNew":true}]"#;
         let parsed: Vec<IndexEntry> = serde_json::from_str(raw).expect("unknown fields ignored");
         assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn for_host_returns_matching_logins_ranked_without_secrets() {
+        let _g = test_lock();
+        holds(vec![
+            IndexEntry {
+                id: "sib".into(),
+                kind: "login".into(),
+                name: "Sibling".into(),
+                hostnames: vec!["accounts.example.com".into()],
+                username: "sib".into(),
+                password: "secret-password".into(),
+                totp: Some("JBSWY3DPEHPK3PXP".into()),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "parent".into(),
+                kind: "login".into(),
+                name: "Parent".into(),
+                hostnames: vec!["example.com".into()],
+                username: "par".into(),
+                password: "secret-password".into(),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "exact".into(),
+                kind: "login".into(),
+                name: "Exact".into(),
+                hostnames: vec!["app.example.com".into()],
+                username: "ex".into(),
+                password: "secret-password".into(),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "other".into(),
+                kind: "login".into(),
+                name: "Other".into(),
+                hostnames: vec!["other.org".into()],
+                username: "ot".into(),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "no-host".into(),
+                kind: "login".into(),
+                name: "No host".into(),
+                hostnames: vec![],
+                username: "nh".into(),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "card".into(),
+                kind: "card".into(),
+                name: "Visa".into(),
+                hostnames: vec!["app.example.com".into()],
+                brand: Some("Visa".into()),
+                ..Default::default()
+            },
+        ]);
+
+        let hits = for_host(&open(), "app.example.com", 8).matches;
+        assert_eq!(
+            hits.iter()
+                .map(|m| m.summary.id.as_str())
+                .collect::<Vec<_>>(),
+            ["exact", "parent", "sib"]
+        );
+        let json = serde_json::to_string(&hits).unwrap();
+        assert!(!json.contains("secret-password"));
+        assert!(!json.contains("JBSWY3DPEHPK3PXP"));
+        assert!(for_host(&open(), "   ", 8).matches.is_empty());
+        assert!(for_host(&open(), "unmatched.test", 8).matches.is_empty());
+    }
+
+    #[test]
+    fn for_host_respects_host_rules_and_several_open_vaults() {
+        let _g = test_lock();
+        holds(vec![
+            IndexEntry {
+                id: "exact-only".into(),
+                kind: "login".into(),
+                name: "Exact only".into(),
+                hostnames: vec!["example.com".into()],
+                subdomain_match: Some("exact".into()),
+                username: "ex".into(),
+                ..Default::default()
+            },
+            IndexEntry {
+                id: "never-here".into(),
+                kind: "login".into(),
+                name: "Never".into(),
+                hostnames: vec!["example.com".into(), "admin.example.com".into()],
+                host_rules: vec![None, Some("never".into())],
+                username: "nev".into(),
+                ..Default::default()
+            },
+            login("parent", "example.com", "par"),
+        ]);
+        open_vaults::testing::open("family");
+        set("family", vec![login("fam", "admin.example.com", "fam")]);
+
+        // Family has the exact host match, so it leads Personal's parent-domain match.
+        let hits = for_host(&[VAULT.into(), "family".into()], "admin.example.com", 8).matches;
+        assert_eq!(
+            hits.iter()
+                .map(|m| (m.summary.vault_id.as_str(), m.summary.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("family", "fam"), (VAULT, "parent")]
+        );
+        open_vaults::close_all();
     }
 }

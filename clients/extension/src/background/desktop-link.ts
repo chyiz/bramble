@@ -650,6 +650,7 @@ export async function confirmDesktopLink(id: string, matches: boolean): Promise<
 		held = link;
 		linkWanted = true;
 		startKeepalive();
+		onLinkHeld?.();
 		return state;
 	} catch (e) {
 		link.answer = null;
@@ -888,6 +889,8 @@ export interface DesktopFill {
 
 /** Where a fill the app asked for goes. Set by the autofill side. */
 let onFillRequest: ((fill: DesktopFill) => void) | null = null;
+/** Announced whenever the held link comes up, so the active tab is reported right away. */
+let onLinkHeld: (() => void) | null = null;
 
 /** A fill as the app frames it. Its `code` is the one-time code; an older app's `totp` is the
  *  authenticator key. */
@@ -901,6 +904,11 @@ interface WireFill {
 /** Register the handler for a fill the desktop panel asked for. */
 export function onDesktopFillRequest(handler: (fill: DesktopFill) => void): void {
 	onFillRequest = handler;
+}
+
+/** Register the handler run when the held desktop link connects or reconnects. */
+export function onDesktopLinkHeld(handler: () => void): void {
+	onLinkHeld = handler;
 }
 
 /**
@@ -1234,6 +1242,7 @@ async function connectHeld(via?: string): Promise<HeldLink | null> {
 	}
 	link.files = Array.isArray(caps?.caps) && caps.caps.includes(CAP_FILES);
 	held = link;
+	onLinkHeld?.();
 	if (source.legacy) void adoptLegacyLink(link);
 	return link;
 }

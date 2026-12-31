@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { loadBackground } from "../test/test-harness";
 
 // The desktop app pushes the one-time code as of the fill. An older app pushed the authenticator
@@ -9,6 +9,10 @@ import { loadBackground } from "../test/test-harness";
 const h = vi.hoisted(() => ({
 	/** The handler the autofill side registers for a fill the app pushes. */
 	onFill: null as null | ((fill: Record<string, unknown>) => void),
+	/** The handler the autofill side registers for when the held desktop link comes up. */
+	onLinkHeld: null as null | (() => void),
+	held: false,
+	reported: [] as string[],
 }));
 
 // Only this seam is under test. Reaching the handler through a real native port would re-test
@@ -17,8 +21,13 @@ vi.mock("./desktop-link", () => ({
 	onDesktopFillRequest: (handler: (fill: Record<string, unknown>) => void) => {
 		h.onFill = handler;
 	},
-	linkIsHeld: () => false,
-	reportActiveTab: async () => {},
+	onDesktopLinkHeld: (handler: () => void) => {
+		h.onLinkHeld = handler;
+	},
+	linkIsHeld: () => h.held,
+	reportActiveTab: async (hostname: string) => {
+		h.reported.push(hostname);
+	},
 	openDesktopLink: async () => false,
 	openSyncLink: async () => false,
 	closeSyncLink: async () => {},
@@ -30,6 +39,13 @@ vi.mock("./desktop-link", () => ({
 	desktopSyncKey: async () => null,
 	setEnrollFrameSink: () => {},
 }));
+
+beforeEach(() => {
+	h.onFill = null;
+	h.onLinkHeld = null;
+	h.held = false;
+	h.reported = [];
+});
 
 /** RFC 6238's SHA1 secret, whose 6-digit code at T=59s is a published vector. */
 const SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -80,5 +96,68 @@ describe("a fill pushed by the desktop app", () => {
 	it("fills a login with no authenticator key at all", async () => {
 		const payload = await fillFromApp(null);
 		expect(payload).toEqual({ username: "octocat", password: "hunter2" });
+	});
+});
+
+describe("reporting the active tab to the desktop app", () => {
+	it("reports the active web tab once the desktop link connects", async () => {
+		const bg = await loadBackground({ openTabs: [{ id: 11, url: "https://github.com/login" }] });
+		expect(h.reported).toEqual([]);
+
+		h.held = true;
+		h.onLinkHeld?.();
+		await bg.flush();
+
+		expect(h.reported).toEqual(["github.com"]);
+	});
+
+	it("reports empty for non-web pages instead of extension ids or internal hosts", async () => {
+		let currentTab = {
+			id: 11,
+			url: "moz-extension://70ad1e2b-d333-429a-8f83-9db8ed9a49c9/options.html",
+		};
+		const bg = await loadBackground({ openTabs: [currentTab] });
+		bg.chrome.tabs.query = vi.fn(async () => [currentTab]);
+		h.held = true;
+
+		bg.fireTabActivated();
+		await bg.flush();
+
+		currentTab = { id: 12, url: "chrome://settings" };
+		bg.fireTabActivated();
+		await bg.flush();
+
+		currentTab = { id: 13, url: "http://localhost:3000/login" };
+		bg.fireTabActivated();
+		await bg.flush();
+
+		expect(h.reported).toEqual(["", "", "localhost"]);
+	});
+
+	it("updates when switching browser windows and ignores losing OS focus", async () => {
+		const bg = await loadBackground({ openTabs: [{ id: 11, url: "https://example.com/sign-in" }] });
+		h.held = true;
+
+		// Opening the desktop panel shifts OS focus away from the browser; keep the last tab.
+		bg.fireWindowFocusChanged(bg.chrome.windows.WINDOW_ID_NONE);
+		await bg.flush();
+		expect(h.reported).toEqual([]);
+
+		bg.fireWindowFocusChanged(9);
+		await bg.flush();
+		expect(h.reported).toEqual(["example.com"]);
+	});
+
+	it("ignores URL changes on inactive background tabs", async () => {
+		const bg = await loadBackground({ openTabs: [{ id: 11, url: "https://example.com" }] });
+		h.held = true;
+
+		bg.fireTabUpdated(12, { url: "https://other.example" }, { active: false });
+		await bg.flush();
+		expect(h.reported).toEqual([]);
+
+		bg.fireTabUpdated(11, { url: "https://example.com/next" }, { active: true });
+		await bg.flush();
+		expect(h.reported).toEqual(["example.com"]);
 	});
 });

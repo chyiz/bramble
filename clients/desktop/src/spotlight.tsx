@@ -9,7 +9,7 @@ import { cardSite } from "@core/entry-icons/builtin";
 import { vaultColorClass } from "@core/vault/vault-colors";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, CornerDownLeft, Search } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { reportActivity } from "./activity";
 import "./styles/index.css";
@@ -21,8 +21,17 @@ import "./styles/spotlight.css";
  * has nothing typed, which is the height the shell opens it at next. */
 function useWindowTracksContent(
 	ref: React.RefObject<HTMLElement | null>,
-	collapsed: React.RefObject<boolean>,
+	collapsed: boolean,
+	shown: number,
+	query: string,
+	results: Results,
+	outcome: string | null,
 ) {
+	const collapsedRef = useRef(collapsed);
+	const syncRef = useRef<(() => void) | null>(null);
+	useLayoutEffect(() => {
+		collapsedRef.current = collapsed;
+	}, [collapsed]);
 	useEffect(() => {
 		const el = ref.current;
 		if (!el) return;
@@ -32,18 +41,30 @@ function useWindowTracksContent(
 			frame = requestAnimationFrame(() => {
 				void invoke("spotlight_set_height", {
 					height: el.offsetHeight,
-					collapsed: collapsed.current,
+					collapsed: collapsedRef.current,
 				});
 			});
 		};
+		syncRef.current = sync;
 		const observer = new ResizeObserver(sync);
 		observer.observe(el);
 		sync();
 		return () => {
+			syncRef.current = null;
 			observer.disconnect();
 			cancelAnimationFrame(frame);
 		};
-	}, [ref, collapsed]);
+	}, [ref]);
+	// Re-sync even when the panel returns to the height ResizeObserver last saw: toggle() resets
+	// the native window to the collapsed height on every open, and active-tab matches can
+	// repopulate the same height before ResizeObserver observes the intermediate collapse.
+	useEffect(() => {
+		void shown;
+		void query;
+		void results;
+		void outcome;
+		syncRef.current?.();
+	}, [shown, query, results, outcome]);
 }
 
 /**
@@ -222,8 +243,11 @@ function Spotlight() {
 	const [query, setQuery] = useState("");
 	const [results, setResults] = useState<Results>(NOTHING);
 	const [selected, setSelected] = useState(0);
-	/** The page a fill would land on, as the browser last reported it. */
-	const [target, setTarget] = useState<string | null>(null);
+	const [shown, setShown] = useState(0);
+	/** The page a fill would land on, as the browser last reported it. A fresh wrapper per open so
+	 * reopening on the same tab still refreshes its matches. */
+	const [tab, setTab] = useState<{ host: string } | null>(null);
+	const target = tab?.host ?? null;
 	/** What the last Enter actually did. Silence here cost an evening: a fill that found no
 	 * browser, no field, or a page the entry is not for looked identical to one that worked. */
 	const [outcome, setOutcome] = useState<string | null>(null);
@@ -235,17 +259,26 @@ function Spotlight() {
 	const selectedRef = useRef(0);
 	selectedRef.current = selected;
 
-	const collapsed = useRef(true);
-	collapsed.current = query.length === 0 && outcome === null;
-	useWindowTracksContent(panel, collapsed);
+	const isCollapsed = query.length === 0 && results.matches.length === 0 && outcome === null;
+	useWindowTracksContent(panel, isCollapsed, shown, query, results, outcome);
 	// Using the panel is using the vault, so it holds off the auto-lock.
 	useEffect(() => reportActivity(), []);
 
-	// Search on every keystroke, in every open vault. The index lives in the Rust process and is
-	// metadata only, so this is a lookup over a few hundred rows rather than an unlock.
+	// Search on every keystroke, in every open vault, or list logins matching the active browser
+	// tab while the field is empty. The index lives in the Rust process and is metadata only, so
+	// this is a lookup over a few hundred rows rather than an unlock.
 	useEffect(() => {
+		if (query.length === 0 && !tab) {
+			setResults(NOTHING);
+			setSelected(0);
+			return;
+		}
 		let cancelled = false;
-		void invoke<Results>("spotlight_search", { query, limit: MAX_RESULTS })
+		void invoke<Results>("spotlight_search", {
+			query,
+			limit: MAX_RESULTS,
+			...(query.length === 0 && tab ? { host: tab.host } : {}),
+		})
 			.then((found) => {
 				if (cancelled) return;
 				setResults(found);
@@ -259,7 +292,7 @@ function Spotlight() {
 		return () => {
 			cancelled = true;
 		};
-	}, [query]);
+	}, [query, tab]);
 
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
@@ -347,9 +380,14 @@ function Spotlight() {
 	// survives between openings and a mount-time focus would only ever fire once. Reset on every
 	// opening instead, so it always opens empty and ready to type.
 	useEffect(() => {
+		let shownSeq = 0;
 		const onShown = () => {
+			const seq = ++shownSeq;
 			setQuery("");
 			setOutcome(null);
+			setResults(NOTHING);
+			setTab(null);
+			setShown((n) => n + 1);
 			// The open vault's tint, which the main window keeps in the storage the two share. The
 			// vault may have changed while the panel was hidden.
 			showLastTint();
@@ -357,8 +395,14 @@ function Spotlight() {
 			// Re-read on every appearance. Tabs are switched while the panel is hidden, so a
 			// target read once would name a page the fill is not going to.
 			void invoke<string | null>("spotlight_active_tab")
-				.then(setTarget)
-				.catch(() => setTarget(null));
+				.then((host) => {
+					if (seq !== shownSeq) return;
+					setTab(host ? { host } : null);
+				})
+				.catch(() => {
+					if (seq !== shownSeq) return;
+					setTab(null);
+				});
 		};
 		// The window can turn key after the opening was announced; the field takes focus then too.
 		const onFocus = () => input.current?.focus();
@@ -398,10 +442,10 @@ function Spotlight() {
 					className="flex-1 bg-transparent border-0 outline-none text-xl font-medium placeholder:text-foreground/60 placeholder:font-medium"
 				/>
 			</div>
-			{/* Only once there is a query. An empty results area is dead space the user has to
-			    look past, and on a transparent window it is worse than dead: it is a pane of
-			    blur over whatever they were reading. */}
-			{query.length > 0 && (
+			{/* Only once there is a query or a match for the active browser tab. An empty results area
+			    is dead space the user has to look past, and on a transparent window it is worse than
+			    dead: it is a pane of blur over whatever they were reading. */}
+			{(query.length > 0 || results.matches.length > 0) && (
 				<div className="flex min-h-0 flex-col border-t border-white/10 p-2">
 					{results.matches.length === 0 ? (
 						<p className="px-3 py-3 text-sm text-foreground/70">No matches</p>

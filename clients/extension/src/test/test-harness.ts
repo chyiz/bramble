@@ -74,12 +74,18 @@ export interface BackgroundHarness {
 	fireCommand: (command: string, tab?: { id?: number }) => void;
 	fireIdle: (state: string) => void;
 	fireStorageChanged: (changes: Record<string, unknown>, area: string) => void;
-	/** A tab navigating (`{ url }`) or closing: what ends a card carry. */
-	fireTabUpdated: (tabId: number, change: Record<string, unknown>) => void;
+	/** A tab becoming active, navigating (`{ url }`), or closing. */
+	fireTabActivated: (info?: Record<string, unknown>) => void;
+	fireTabUpdated: (
+		tabId: number,
+		change: Record<string, unknown>,
+		tab?: Record<string, unknown>,
+	) => void;
 	fireTabRemoved: (tabId: number) => void;
 	fireInstalled: () => void;
 	fireStartup: () => void;
 	fireWindowCreated: (win: AnyMsg) => void;
+	fireWindowFocusChanged: (windowId: number) => void;
 	/** Simulate a view (popup/options/pop-out) opening a runtime port; returns a handle whose
 	 * disconnect() models the view closing, and post() a message from it. A view in a tab passes
 	 * `tabId`, its port's sender.tab. */
@@ -144,11 +150,13 @@ interface HarnessState {
 	/** runtime.onStartup takes several too: the pop-out's bounds fix-up registers apart. */
 	startupListeners: (() => unknown)[];
 	windowCreatedListeners: ((win: AnyMsg) => unknown)[];
+	windowFocusChangedListeners: ((windowId: number) => unknown)[];
 	/** storage.onChanged also permits multiple listeners (vek/session plus background policy). */
 	storageChangedListeners: Array<(changes: Record<string, unknown>, area: string) => void>;
-	/** tabs.onUpdated / onRemoved take several listeners too: the desktop link watches the active
-	 * tab while the card carry watches for the page leaving under it. */
+	/** tabs.onActivated / onUpdated / onRemoved take several listeners too: the desktop link
+	 * watches the active tab while the card carry watches for the page leaving under it. */
 	tabListeners: {
+		activated: Array<(...args: any[]) => any>;
 		updated: Array<(...args: any[]) => any>;
 		removed: Array<(...args: any[]) => any>;
 	};
@@ -279,8 +287,9 @@ function makeChrome(opts: ChromeMockOptions): { chrome: any; state: HarnessState
 		commandListeners: [],
 		startupListeners: [],
 		windowCreatedListeners: [],
+		windowFocusChangedListeners: [],
 		storageChangedListeners: [],
-		tabListeners: { updated: [], removed: [] },
+		tabListeners: { activated: [], updated: [], removed: [] },
 		messageListeners: [],
 		pendingSessionStorageChanges: [],
 		documents: opts.documents ?? [],
@@ -424,6 +433,11 @@ function makeChrome(opts: ChromeMockOptions): { chrome: any; state: HarnessState
 				return { id: LAUNCHED_TAB_ID };
 			}),
 			captureVisibleTab: vi.fn(async () => "data:image/png;base64,AAAA"),
+			onActivated: {
+				addListener: (fn: any) => {
+					state.tabListeners.activated.push(fn);
+				},
+			},
 			onUpdated: {
 				addListener: (fn: any) => {
 					state.tabListeners.updated.push(fn);
@@ -436,6 +450,7 @@ function makeChrome(opts: ChromeMockOptions): { chrome: any; state: HarnessState
 			},
 		},
 		windows: {
+			WINDOW_ID_NONE: -1,
 			create: vi.fn(async (createOpts: AnyMsg) => {
 				state.windowsCreated.push(createOpts);
 				return { id: 999 };
@@ -451,6 +466,11 @@ function makeChrome(opts: ChromeMockOptions): { chrome: any; state: HarnessState
 			onCreated: {
 				addListener: (fn: any) => {
 					state.windowCreatedListeners.push(fn);
+				},
+			},
+			onFocusChanged: {
+				addListener: (fn: any) => {
+					state.windowFocusChangedListeners.push(fn);
 				},
 			},
 		},
@@ -516,8 +536,12 @@ export async function loadBackground(opts: ChromeMockOptions = {}): Promise<Back
 		fireStorageChanged: (changes, area2) => {
 			for (const listener of state.storageChangedListeners) listener(changes, area2);
 		},
-		fireTabUpdated: (tabId, change) => {
-			for (const listener of state.tabListeners.updated) listener(tabId, change, { id: tabId });
+		fireTabActivated: (info = { tabId: 1, windowId: 7 }) => {
+			for (const listener of state.tabListeners.activated) listener(info);
+		},
+		fireTabUpdated: (tabId, change, tab) => {
+			for (const listener of state.tabListeners.updated)
+				listener(tabId, change, { id: tabId, ...tab });
 		},
 		fireTabRemoved: (tabId) => {
 			for (const listener of state.tabListeners.removed) listener(tabId, {});
@@ -528,6 +552,9 @@ export async function loadBackground(opts: ChromeMockOptions = {}): Promise<Back
 		},
 		fireWindowCreated: (win) => {
 			for (const listener of state.windowCreatedListeners) listener(win);
+		},
+		fireWindowFocusChanged: (windowId) => {
+			for (const listener of state.windowFocusChangedListeners) listener(windowId);
 		},
 		fireConnect: (name = "tp-view", tabId) => {
 			const disconnectListeners: Array<() => void> = [];

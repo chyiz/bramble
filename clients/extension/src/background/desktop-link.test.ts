@@ -601,6 +601,16 @@ describe("a fill the app asks for", () => {
 			{ ...fill, totpCode: null, totpKey: "otpauth://totp/x?secret=JBSWY3DP" },
 		]);
 	});
+
+	it("announces when the held link connects so the active tab is reported immediately", async () => {
+		const mod = await load();
+		let announced = 0;
+		mod.onDesktopLinkHeld(() => {
+			if (mod.linkIsHeld()) announced++;
+		});
+		await open(mod, []);
+		expect(announced).toBe(1);
+	});
 });
 
 describe("files over the held link", () => {
